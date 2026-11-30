@@ -1,7 +1,12 @@
-import React, { StrictMode, Suspense } from 'react'
-import { QueryClient } from '@tanstack/query-core'
-import { fireEvent, render } from '@testing-library/react'
-import { Provider, atom, useAtom, useSetAtom } from 'jotai'
+import React, { StrictMode, Suspense, useState } from 'react'
+import { QueryClient, type QueryFunctionContext } from '@tanstack/query-core'
+import {
+  useIsFetching,
+  useQuery,
+  useSuspenseQuery,
+} from '@tanstack/react-query'
+import { fireEvent, render, screen } from '@testing-library/react'
+import { Provider, atom, useAtom, useAtomValue, useSetAtom } from 'jotai'
 import { ErrorBoundary } from 'react-error-boundary'
 import { vi } from 'vitest'
 import { atomWithSuspenseQuery } from '../src'
@@ -547,4 +552,197 @@ it(`ensure that setQueryData for an inactive query updates its atom state`, asyn
   fireEvent.click(await findByText('Set page 1'))
   await expect(() => findByText('loading')).rejects.toThrow()
   await findByText('Name: Alex Smith')
+})
+
+type CountData = { response: { count: number } }
+
+describe.each<{
+  api: string
+  createUseCount: (params: {
+    options: {
+      queryKey: string[]
+      queryFn: (context: QueryFunctionContext) => Promise<CountData>
+      staleTime?: number
+      retry: false
+    }
+    queryClient: QueryClient
+  }) => () => number
+}>([
+  {
+    api: 'atomWithSuspenseQuery',
+    createUseCount: ({ options, queryClient }) => {
+      const countAtom = atomWithSuspenseQuery(
+        () => options,
+        () => queryClient
+      )
+      return () => useAtomValue(countAtom).data.response.count
+    },
+  },
+  {
+    api: 'useSuspenseQuery',
+    createUseCount:
+      ({ options, queryClient }) =>
+      () =>
+        useSuspenseQuery(options, queryClient).data.response.count,
+  },
+])('cancellation with $api', ({ createUseCount }) => {
+  const createQueryFnHangingFirstCallThenAnswer = (
+    answer: () => Promise<CountData>
+  ) => {
+    let callCount = 0
+    return vi.fn(
+      ({ signal }: QueryFunctionContext) =>
+        new Promise<CountData>((resolve, reject) => {
+          callCount++
+          if (callCount > 1) return resolve(answer())
+          signal.addEventListener('abort', () => reject(new Error('aborted')))
+        })
+    )
+  }
+
+  const renderCounter = ({
+    answer,
+    ...queryParams
+  }: {
+    staleTime?: number
+    answer: () => Promise<CountData>
+  }) => {
+    const queryKey = ['count']
+    const queryClient = new QueryClient()
+    const queryFn = createQueryFnHangingFirstCallThenAnswer(answer)
+    const options = {
+      queryKey,
+      queryFn,
+      retry: false as const,
+      ...queryParams,
+    }
+    const useCount = createUseCount({ options, queryClient })
+
+    const Counter = () => <div>count: {useCount()}</div>
+    const SiblingSubscriber = () => {
+      useQuery(options, queryClient)
+      return null
+    }
+    const FetchingCount = () => (
+      <div>fetching: {useIsFetching({ queryKey }, queryClient)}</div>
+    )
+    const App = () => {
+      const [shown, setShown] = useState(true)
+      return (
+        <>
+          <FetchingCount />
+          <button onClick={() => setShown((s) => !s)}>
+            {shown ? 'unmount' : 'mount'}
+          </button>
+          {shown && (
+            <>
+              <SiblingSubscriber />
+              <ErrorBoundary
+                fallbackRender={({ error }) => <>error: {error.message}</>}>
+                <Suspense fallback="loading">
+                  <Counter />
+                </Suspense>
+              </ErrorBoundary>
+            </>
+          )}
+        </>
+      )
+    }
+
+    render(<App />)
+
+    return {
+      queryFn,
+      cancelQueries: () => queryClient.cancelQueries({ queryKey }),
+      setQueryData: (data: CountData) =>
+        queryClient.setQueryData(queryKey, data),
+      unmountAll: () => fireEvent.click(screen.getByText('unmount')),
+      mountAll: () => fireEvent.click(screen.getByText('mount')),
+      findSuspenseFallback: () => screen.findByText('loading'),
+      querySuspenseFallback: () => screen.queryByText('loading'),
+      findCount: (count: number) => screen.findByText(`count: ${count}`),
+      findError: (message: string) => screen.findByText(`error: ${message}`),
+      findFetching: (count: number) => screen.findByText(`fetching: ${count}`),
+    }
+  }
+
+  it('refetches instead of throwing when the pending fetch is cancelled while suspended', async () => {
+    const app = renderCounter({
+      answer: () => Promise.resolve({ response: { count: 2 } }),
+    })
+
+    await app.findSuspenseFallback()
+    expect(app.queryFn).toHaveBeenCalledTimes(1)
+
+    await app.cancelQueries()
+    await app.findCount(2)
+    expect(app.queryFn).toHaveBeenCalledTimes(2)
+  })
+
+  it('reads the query again after unsubscribing the last observer cancelled the fetch', async () => {
+    const app = renderCounter({
+      answer: () => Promise.resolve({ response: { count: 2 } }),
+    })
+
+    await app.findSuspenseFallback()
+    expect(app.queryFn).toHaveBeenCalledTimes(1)
+
+    app.unmountAll()
+    expect(app.querySuspenseFallback()).toBeNull()
+
+    app.mountAll()
+    await app.findCount(2)
+    expect(app.queryFn).toHaveBeenCalledTimes(2)
+  })
+
+  it('fetches again only once mounted again after a cancellation', async () => {
+    const app = renderCounter({
+      answer: () => Promise.resolve({ response: { count: 2 } }),
+    })
+
+    await app.findSuspenseFallback()
+    expect(app.queryFn).toHaveBeenCalledTimes(1)
+
+    app.unmountAll()
+    expect(app.querySuspenseFallback()).toBeNull()
+    await app.findFetching(0)
+    expect(app.queryFn).toHaveBeenCalledTimes(1)
+
+    app.mountAll()
+    await app.findCount(2)
+    expect(app.queryFn).toHaveBeenCalledTimes(2)
+  })
+
+  it('serves data cached after a cancellation without fetching again', async () => {
+    const app = renderCounter({
+      staleTime: Infinity,
+      answer: () => Promise.resolve({ response: { count: 2 } }),
+    })
+
+    await app.findSuspenseFallback()
+    expect(app.queryFn).toHaveBeenCalledTimes(1)
+
+    app.unmountAll()
+    expect(app.querySuspenseFallback()).toBeNull()
+
+    app.setQueryData({ response: { count: 42 } })
+    expect(app.queryFn).toHaveBeenCalledTimes(1)
+
+    app.mountAll()
+    await app.findCount(42)
+    expect(app.queryFn).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows a server error that follows a cancellation in the error boundary without fetching again', async () => {
+    const app = renderCounter({
+      answer: () => Promise.reject(new Error('server error')),
+    })
+
+    await app.findSuspenseFallback()
+    expect(app.queryFn).toHaveBeenCalledTimes(1)
+
+    await app.cancelQueries()
+    await app.findError('server error')
+    expect(app.queryFn).toHaveBeenCalledTimes(2)
+  })
 })
