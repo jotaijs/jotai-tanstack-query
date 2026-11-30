@@ -1,4 +1,5 @@
 import {
+  CancelledError,
   QueryClient,
   type QueryKey,
   QueryObserver,
@@ -35,6 +36,15 @@ export function baseAtomWithQuery<
   void
 > {
   const refreshAtom = atom(0)
+  const triggerRefreshAtom = atom<[triggerRefresh?: () => void]>([])
+  triggerRefreshAtom.INTERNAL_onInit = (store) => {
+    store.set(triggerRefreshAtom, [() => store.set(refreshAtom, (c) => c + 1)])
+  }
+  if (process.env.NODE_ENV !== 'production') {
+    refreshAtom.debugPrivate = true
+    triggerRefreshAtom.debugPrivate = true
+  }
+
   const clientAtom = atom(getQueryClient)
   if (process.env.NODE_ENV !== 'production') {
     clientAtom.debugPrivate = true
@@ -122,10 +132,19 @@ export function baseAtomWithQuery<
       const observer = get(observerAtom)
       const defaultedOptions = get(defaultedOptionsAtom)
 
-      const result = get(get(dataAtom))
+      get(get(dataAtom))
+      const result = observer.getOptimisticResult(defaultedOptions)
 
       if (shouldSuspend(defaultedOptions, result, false)) {
-        return observer.fetchOptimistic(defaultedOptions)
+        const promise = observer.fetchOptimistic(defaultedOptions)
+        promise.catch((error: unknown) => {
+          if (!(error instanceof CancelledError)) return
+          Promise.resolve().then(() => {
+            const [triggerRefresh] = get(triggerRefreshAtom)
+            triggerRefresh?.()
+          })
+        })
+        return promise
       }
 
       if (
