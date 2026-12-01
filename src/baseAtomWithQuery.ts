@@ -54,7 +54,9 @@ export function baseAtomWithQuery<
   const defaultedOptionsAtom = atom((get) => {
     const client = get(clientAtom)
     const options = getOptions(get)
-    const defaultedOptions = client.defaultQueryOptions(options)
+    const defaultedOptions = ensureStaleTime(
+      client.defaultQueryOptions(options)
+    )
 
     const cache = get(observerCacheAtom)
     const cachedObserver = cache.get(client)
@@ -65,7 +67,7 @@ export function baseAtomWithQuery<
       cachedObserver.setOptions(defaultedOptions)
     }
 
-    return ensureStaleTime(defaultedOptions)
+    return defaultedOptions
   })
   if (process.env.NODE_ENV !== 'production') {
     defaultedOptionsAtom.debugPrivate = true

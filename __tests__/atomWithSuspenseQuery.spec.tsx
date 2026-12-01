@@ -1,7 +1,18 @@
-import React, { StrictMode, Suspense } from 'react'
+import React, { StrictMode, Suspense, useState } from 'react'
 import { QueryClient } from '@tanstack/query-core'
-import { fireEvent, render } from '@testing-library/react'
-import { Provider, atom, useAtom, useSetAtom } from 'jotai'
+import {
+  type UseSuspenseQueryOptions,
+  useSuspenseQuery,
+} from '@tanstack/react-query'
+import { fireEvent, render, screen } from '@testing-library/react'
+import {
+  type PrimitiveAtom,
+  Provider,
+  atom,
+  useAtom,
+  useAtomValue,
+  useSetAtom,
+} from 'jotai'
 import { ErrorBoundary } from 'react-error-boundary'
 import { vi } from 'vitest'
 import { atomWithSuspenseQuery } from '../src'
@@ -103,7 +114,7 @@ describe('intialData test', () => {
         return mockFetch({ count: 10 })
       },
       initialData: { response: { count: 0 } },
-      staleTime: 0,
+      initialDataUpdatedAt: 0,
     }))
     const Counter = () => {
       const [countData] = useAtom(countAtom)
@@ -148,7 +159,7 @@ describe('intialData test', () => {
         return mockFetch({ count: myNumber })
       },
       initialData: { response: { count: 0 } },
-      staleTime: 0,
+      initialDataUpdatedAt: 0,
     }))
     const Counter = () => {
       const [countData] = useAtom(countAtom)
@@ -547,4 +558,146 @@ it(`ensure that setQueryData for an inactive query updates its atom state`, asyn
   fireEvent.click(await findByText('Set page 1'))
   await expect(() => findByText('loading')).rejects.toThrow()
   await findByText('Name: Alex Smith')
+})
+
+describe.each<{
+  api: string
+  createUseData(params: {
+    getOptions: (
+      id: number
+    ) => UseSuspenseQueryOptions<string> & { queryFn: () => Promise<string> }
+    idAtom: PrimitiveAtom<number>
+    queryClient: QueryClient
+  }): () => string
+}>([
+  {
+    api: 'atomWithSuspenseQuery',
+    createUseData({ getOptions, idAtom, queryClient }) {
+      const dataAtom = atomWithSuspenseQuery(
+        (get) => getOptions(get(idAtom)),
+        () => queryClient
+      )
+      return () => useAtomValue(dataAtom).data
+    },
+  },
+  {
+    api: 'useSuspenseQuery',
+    createUseData({ getOptions, idAtom, queryClient }) {
+      return () => {
+        const { data } = useSuspenseQuery(
+          getOptions(useAtomValue(idAtom)),
+          queryClient
+        )
+        return data
+      }
+    },
+  },
+])('staleTime under suspense with $api', ({ createUseData }) => {
+  const renderData = (
+    queryParams: Pick<
+      UseSuspenseQueryOptions<string>,
+      'staleTime' | 'initialData' | 'initialDataUpdatedAt'
+    > = {}
+  ) => {
+    const queryClient = new QueryClient()
+    const queryFn = vi.fn(async (id: number) => `id: ${id}`)
+    const idAtom = atom(1)
+    const useData = createUseData({
+      getOptions: (id) => ({
+        queryKey: ['data', id],
+        queryFn: () => queryFn(id),
+        ...queryParams,
+      }),
+      idAtom,
+      queryClient,
+    })
+
+    const Data = () => <div>{useData()}</div>
+    const App = () => {
+      const [shown, setShown] = useState(true)
+      const setId = useSetAtom(idAtom)
+      return (
+        <>
+          <button onClick={() => setShown((s) => !s)}>
+            {shown ? 'unmount' : 'mount'}
+          </button>
+          <button onClick={() => setId(2)}>switch to id 2</button>
+          {shown && (
+            <Suspense fallback="loading">
+              <Data />
+            </Suspense>
+          )}
+        </>
+      )
+    }
+
+    render(
+      <StrictMode>
+        <App />
+      </StrictMode>
+    )
+
+    return {
+      queryFn,
+      unmount: () => fireEvent.click(screen.getByText('unmount')),
+      mount: () => fireEvent.click(screen.getByText('mount')),
+      switchToId2: () => fireEvent.click(screen.getByText('switch to id 2')),
+      findData: (data: string) => screen.findByText(data),
+    }
+  }
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it.each([
+    ['0', 0],
+    ['() => 0', () => 0],
+  ])('fetches once on mount with staleTime: %s', async (_, staleTime) => {
+    const app = renderData({ staleTime })
+
+    await app.findData('id: 1')
+    expect(app.queryFn).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ["'static'", 'static' as const],
+    ['() => Infinity', () => Infinity],
+  ])(
+    'does not fetch again on a remount 2 seconds later with staleTime: %s',
+    async (_, staleTime) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true })
+      const app = renderData({ staleTime })
+
+      await app.findData('id: 1')
+      app.unmount()
+      vi.advanceTimersByTime(2000)
+      app.mount()
+      await app.findData('id: 1')
+      expect(app.queryFn).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  it('fetches the new query once when a dependency changes', async () => {
+    const app = renderData()
+
+    await app.findData('id: 1')
+    app.switchToId2()
+    await app.findData('id: 2')
+    expect(app.queryFn.mock.calls).toEqual([[1], [2]])
+  })
+
+  it('does not fetch on mount with initialData and staleTime: 0', async () => {
+    const app = renderData({ staleTime: 0, initialData: 'initial' })
+
+    await app.findData('initial')
+    expect(app.queryFn).toHaveBeenCalledTimes(0)
+  })
+
+  it('fetches on mount with initialData older than the minimum staleTime', async () => {
+    const app = renderData({ initialData: 'initial', initialDataUpdatedAt: 0 })
+
+    await app.findData('id: 1')
+    expect(app.queryFn).toHaveBeenCalledTimes(1)
+  })
 })
