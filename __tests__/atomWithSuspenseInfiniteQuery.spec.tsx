@@ -1,6 +1,9 @@
 import React, { StrictMode, Suspense } from 'react'
-import { fireEvent, render } from '@testing-library/react'
-import { useAtom } from 'jotai'
+import { QueryClient } from '@tanstack/query-core'
+import { useSuspenseInfiniteQuery } from '@tanstack/react-query'
+import { fireEvent, render, screen } from '@testing-library/react'
+import { useAtom, useAtomValue } from 'jotai'
+import { vi } from 'vitest'
 import { atomWithSuspenseInfiniteQuery } from '../src'
 
 it('suspense basic, suspends', async () => {
@@ -54,4 +57,63 @@ it('suspense basic, suspends', async () => {
   await expect(() => findByText('loading')).rejects.toThrow() //refetch implementation in tanstack doesn't trigger loading state
   resolve()
   await findByText('count: 2')
+})
+
+describe.each<{
+  api: string
+  createUsePages(params: {
+    options: {
+      queryKey: string[]
+      queryFn: () => Promise<string>
+      initialPageParam: number
+      getNextPageParam: () => undefined
+      staleTime: number
+    }
+    queryClient: QueryClient
+  }): () => string[]
+}>([
+  {
+    api: 'atomWithSuspenseInfiniteQuery',
+    createUsePages({ options, queryClient }) {
+      const pagesAtom = atomWithSuspenseInfiniteQuery(
+        () => options,
+        () => queryClient
+      )
+      return () => useAtomValue(pagesAtom).data.pages
+    },
+  },
+  {
+    api: 'useSuspenseInfiniteQuery',
+    createUsePages({ options, queryClient }) {
+      return () => {
+        return useSuspenseInfiniteQuery(options, queryClient).data.pages
+      }
+    },
+  },
+])('staleTime under suspense with $api', ({ createUsePages }) => {
+  it('fetches once on mount with staleTime: 0', async () => {
+    const queryFn = vi.fn(async () => 'page')
+    const usePages = createUsePages({
+      options: {
+        queryKey: ['pages'],
+        queryFn,
+        initialPageParam: 0,
+        getNextPageParam: () => undefined,
+        staleTime: 0,
+      },
+      queryClient: new QueryClient(),
+    })
+    const Pages = () => <div>{usePages().join()}</div>
+
+    render(
+      <StrictMode>
+        <Suspense fallback="loading">
+          <Pages />
+        </Suspense>
+      </StrictMode>
+    )
+
+    await screen.findByText('page')
+    expect(queryFn).toHaveBeenCalledTimes(1)
+  })
 })

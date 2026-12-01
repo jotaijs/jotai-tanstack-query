@@ -66,15 +66,21 @@ export const defaultThrowOnError = <
   query: Query<TQueryFnData, TError, TData, TQueryKey>
 ) => typeof query.state.data === 'undefined'
 
+const clampSuspenseStaleTime = (value: number | 'static' | undefined) =>
+  value === 'static' ? value : Math.max(value ?? 1000, 1000)
+
 export const ensureStaleTime = (
   defaultedOptions: DefaultedQueryObserverOptions<any, any, any, any, any>
 ) => {
   if (defaultedOptions.suspense) {
-    if (typeof defaultedOptions.staleTime !== 'number') {
-      return {
-        ...defaultedOptions,
-        staleTime: 1000,
-      }
+    const { staleTime } = defaultedOptions
+    return {
+      ...defaultedOptions,
+      staleTime:
+        typeof staleTime === 'function'
+          ? (query: Query<any, any, any, any>) =>
+              clampSuspenseStaleTime(staleTime(query))
+          : clampSuspenseStaleTime(staleTime),
     }
   }
 
