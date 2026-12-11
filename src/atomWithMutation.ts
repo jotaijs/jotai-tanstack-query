@@ -73,9 +73,10 @@ export function atomWithMutation<
     const resultAtom = atom(currentResult)
 
     resultAtom.onMount = (set) => {
-      observer.subscribe(notifyManager.batchCalls(set))
+      const unsubscribe = observer.subscribe(notifyManager.batchCalls(set))
       return () => {
         observer.reset()
+        unsubscribe()
       }
     }
     if (process.env.NODE_ENV !== 'production') {

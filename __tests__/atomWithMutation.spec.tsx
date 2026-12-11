@@ -1,6 +1,8 @@
 import React, { useState } from 'react'
+import { MutationObserver } from '@tanstack/query-core'
 import { fireEvent, render } from '@testing-library/react'
 import { useAtom } from 'jotai/react'
+import { vi } from 'vitest'
 import { atomWithMutation } from '../src/index'
 
 it('atomWithMutation should be refreshed on unmount (#2060)', async () => {
@@ -51,4 +53,25 @@ it('atomWithMutation should be refreshed on unmount (#2060)', async () => {
   fireEvent.click(getByText('mount'))
   await findByText('status: idle')
   resolve?.()
+})
+
+it('atomWithMutation should unsubscribe on unmount', async () => {
+  const subscribe = vi.spyOn(MutationObserver.prototype, 'subscribe')
+  const mutateAtom = atomWithMutation<number, number>(() => ({
+    mutationKey: ['test-atom-unsubscribe'],
+    mutationFn: async (a) => a,
+  }))
+
+  function TestView() {
+    const [{ status }] = useAtom(mutateAtom)
+    return <p>status: {status}</p>
+  }
+
+  const { findByText, unmount } = render(<TestView />)
+  await findByText('status: idle')
+  unmount()
+
+  const observer = subscribe.mock.contexts[0] as MutationObserver
+  expect(observer.hasListeners()).toBe(false)
+  subscribe.mockRestore()
 })
